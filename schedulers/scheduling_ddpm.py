@@ -50,6 +50,11 @@ class DDPMScheduler(nn.Module):
                 self.num_train_timesteps,
                 dtype=torch.float32,
             )
+        elif self.beta_schedule == 'cosine':
+            # Nichol and Dhariwal (2021), section 3.2.
+            t = torch.linspace(0, 1, self.num_train_timesteps + 1, dtype=torch.float64)
+            alpha_bar = torch.cos((t + 0.008) / 1.008 * (torch.pi / 2)).square()
+            betas = (1 - alpha_bar[1:] / alpha_bar[:-1]).clamp(max=0.999).float()
         else:
             raise NotImplementedError(
                 f"Beta schedule {self.beta_schedule} not implemented."

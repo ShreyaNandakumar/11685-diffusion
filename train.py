@@ -56,11 +56,11 @@ def parse_args(argv=None):
     parser.add_argument("--beta_schedule", type=str, default='linear', help="ddpm beta schedule")
     parser.add_argument("--variance_type", type=str, default='fixed_small', help="ddpm variance type")
     parser.add_argument("--prediction_type", type=str, default='epsilon', help="ddpm epsilon type")
-    parser.add_argument("--clip_sample", type=str2bool, default=True, help="whether to clip sample at each step of reverse process")
+    parser.add_argument("--clip_sample", type=str2bool, default=None, help="clip predicted clean samples (default: pixel space only)")
     parser.add_argument("--clip_sample_range", type=float, default=1.0, help="clip sample range")
     
     # unet
-    parser.add_argument("--unet_in_size", type=int, default=128, help="unet input image size")
+    parser.add_argument("--unet_in_size", type=int, default=None, help="unet input size, inferred from image_size by default")
     parser.add_argument("--unet_in_ch", type=int, default=3, help="unet input channel size")
     parser.add_argument("--unet_ch", type=int, default=128, help="unet channel size")
     parser.add_argument("--unet_ch_mult", type=int, default=[1, 2, 2, 2], nargs='+', help="unet channel multiplier")
@@ -80,6 +80,7 @@ def parse_args(argv=None):
     
     # checkpoint path for inference
     parser.add_argument("--ckpt", type=str, default=None, help="checkpoint path for inference")
+    parser.add_argument("--sample_grid", type=str, default=None, help="optional path to save a grid of evaluation samples")
     
     # first parse of command-line args to check for config file
     args = parser.parse_args(argv)
@@ -114,15 +115,30 @@ def parse_args(argv=None):
         parser.error("Complete the config TODOs (or override them on the command line): "
                      + ', '.join(missing))
     for name in ('batch_size', 'num_classes', 'num_epochs', 'num_train_timesteps',
-                 'num_inference_steps', 'image_size', 'unet_in_size', 'unet_in_ch', 'unet_ch'):
+                 'num_inference_steps', 'image_size', 'unet_in_ch', 'unet_ch'):
         value = getattr(args, name)
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             parser.error(f"{name} must be a positive integer.")
+    spatial_factor = VAE.downsample_factor if args.latent_ddpm else 1
+    model_size = args.image_size // spatial_factor
+    unet_factor = 2 ** (len(args.unet_ch_mult) - 1)
+    if args.image_size % spatial_factor or model_size % unet_factor:
+        parser.error(f"image_size must be divisible by {spatial_factor * unet_factor}.")
+    if args.unet_in_size is None:
+        args.unet_in_size = model_size
+    elif type(args.unet_in_size) is not int or args.unet_in_size != model_size:
+        parser.error(f"unet_in_size must be {model_size} for the selected diffusion mode.")
+    if args.unet_in_ch != 3:
+        parser.error("The RGB dataset and course VAE require 3 U-Net input channels.")
+    if args.clip_sample is None:
+        args.clip_sample = not args.latent_ddpm
     if isinstance(args.num_workers, bool) or not isinstance(args.num_workers, int) or args.num_workers < 0:
         parser.error("num_workers must be a nonnegative integer.")
     if args.num_inference_steps > args.num_train_timesteps:
         parser.error("num_inference_steps cannot exceed num_train_timesteps.")
-    if not 0 < args.beta_start <= args.beta_end < 1:
+    if args.beta_schedule not in ('linear', 'cosine'):
+        parser.error("beta_schedule must be linear or cosine.")
+    if args.beta_schedule == 'linear' and not 0 < args.beta_start <= args.beta_end < 1:
         parser.error("Require 0 < beta_start <= beta_end < 1.")
     if args.learning_rate <= 0 or args.weight_decay < 0:
         parser.error("learning_rate must be positive and weight_decay nonnegative.")
@@ -167,6 +183,8 @@ def main():
     ])
     # TOOD: use image folder for your train dataset
     train_dataset = datasets.ImageFolder(args.data_dir, transform=transform)
+    if args.use_cfg and len(train_dataset.classes) != args.num_classes:
+        raise ValueError(f"Expected {args.num_classes} training classes, found {len(train_dataset.classes)}.")
     
     # TODO: setup dataloader
     sampler = None 
@@ -230,13 +248,13 @@ def main():
         vae = VAE()
         # NOTE: do not change this
         vae.init_from_ckpt('pretrained/model.ckpt')
-        vae.eval()
+        vae.requires_grad_(False).eval()
         
     # Note: this is for cfg
     class_embedder = None
     if args.use_cfg:
         # TODO: 
-        class_embedder = ClassEmbedder(None)
+        class_embedder = ClassEmbedder(args.unet_ch, n_classes=args.num_classes)
         
     # send to device
     unet = unet.to(device)
@@ -247,8 +265,11 @@ def main():
         class_embedder = class_embedder.to(device)
     
     # TODO: setup optimizer
+    trainable_params = list(unet.parameters())
+    if class_embedder is not None:
+        trainable_params.extend(class_embedder.parameters())
     optimizer = torch.optim.AdamW(
-        unet.parameters(),
+        trainable_params,
         lr=args.learning_rate,
         weight_decay=args.weight_decay,
     )
@@ -363,7 +384,7 @@ def main():
             # NOTE: this is for latent DDPM 
             if vae is not None:
                 # use vae to encode images as latents
-                images = None 
+                images = vae.encode(images)
                 # NOTE: do not change  this line, this is to ensure the latent has unit std
                 images = images * 0.1845
             
@@ -373,7 +394,7 @@ def main():
             # NOTE: this is for CFG
             if class_embedder is not None:
                 # TODO: use class embedder to get class embeddings
-                class_emb = None 
+                class_emb = class_embedder(labels)
             else:
                 # NOTE: if not cfg, set class_emb to None
                 class_emb = None
@@ -409,7 +430,7 @@ def main():
             loss.backward()
             # TODO: grad clip
             if args.grad_clip:
-                torch.nn.utils.clip_grad_norm_(unet.parameters(), args.grad_clip)
+                torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
             
             # TODO: step your optimizer
             optimizer.step()
@@ -428,7 +449,7 @@ def main():
         unet.eval()        
         if class_embedder is not None:
             class_embedder.eval()
-        generator = torch.Generator(device=device)
+        generator = torch.Generator(device="cpu" if device.type == "mps" else device)
         generator.manual_seed(epoch + args.seed)
         
         # NOTE: this is for CFG
@@ -436,7 +457,14 @@ def main():
             # random sample 4 classes
             classes = torch.randint(0, args.num_classes, (4,), device=device)
             # TODO: fill pipeline
-            gen_images = pipeline(None) 
+            gen_images = pipeline(
+                batch_size=4,
+                num_inference_steps=args.num_inference_steps,
+                classes=classes,
+                guidance_scale=args.cfg_guidance_scale,
+                generator=generator,
+                device=device,
+            )
         else:
             # TODO: fill pipeline
             gen_images = pipeline(

@@ -53,7 +53,7 @@ class DDPMPipeline:
             raise ValueError("Either `total` or `iterable` has to be defined.")
 
     def _prepare_conditioning_inputs(self, batch_size, classes, guidance_scale, device):
-        """Validate class inputs without implementing the student CFG exercise."""
+        """Validate class inputs and decide whether to mix predictions."""
         if classes is None:
             if guidance_scale is not None:
                 raise ValueError("Provide classes when specifying guidance_scale.")
@@ -91,11 +91,13 @@ class DDPMPipeline:
         
         if classes is not None:
             # TODO: get uncond classes
-            uncond_classes = None 
+            uncond_classes = torch.full_like(classes, self.class_embedder.unconditional_class)
             # TODO: get class embeddings from classes
-            class_embeds = None 
+            class_embeds = self.class_embedder(classes)
             # TODO: get uncon class embeddings
-            uncond_embeds = None 
+            uncond_embeds = self.class_embedder(uncond_classes) if use_guidance else None
+            if use_guidance:
+                guided_embeds = torch.cat((uncond_embeds, class_embeds))
         
         # TODO: starts with random noise
         image = randn_tensor(
@@ -114,8 +116,8 @@ class DDPMPipeline:
             # NOTE: this is for CFG
             if use_guidance:
                 # TODO: implement cfg
-                model_input = None 
-                c = None 
+                model_input = torch.cat((image, image))
+                c = guided_embeds
             else:
                 model_input = image
                 # A scale of 1 uses the conditional prediction without CFG mixing.
@@ -127,7 +129,9 @@ class DDPMPipeline:
             if use_guidance:
                 # TODO: implement cfg
                 uncond_model_output, cond_model_output = model_output.chunk(2)
-                model_output = None
+                model_output = uncond_model_output + guidance_scale * (
+                    cond_model_output - uncond_model_output
+                )
             
             # TODO: 2. compute previous image: x_t -> x_t-1 using scheduler
             image = self.scheduler.step(
@@ -142,9 +146,9 @@ class DDPMPipeline:
         # TODO: use VQVAE to get final image
         if self.vae is not None:
             # NOTE: remember to rescale your images
-            image = None 
+            image = self.vae.decode(image / 0.1845)
             # TODO: clamp your images values
-            image = None 
+            image = image.clamp(-1, 1)
         
         # TODO: return final image, re-scale to [0, 1]
         image = (image / 2 + 0.5).clamp(0, 1)

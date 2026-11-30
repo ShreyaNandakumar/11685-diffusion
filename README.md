@@ -13,12 +13,13 @@ Use Python 3.12 and create an isolated environment:
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-python -m unittest discover -s tests -v
+python -m unittest discover -s tests -p 'test_provided_components.py' -v
+python -m unittest discover -s tests -p 'test_vae_checkpoint.py' -v
 ```
 
 The tests use small synthetic inputs on CPU. They need no dataset, pretrained weights, GPU, or W&B login. They check the provided code and command-line setup; they do not implement or grade DDPM, DDIM, VAE, CFG, or FID/IS exercises.
 
-This is an unfinished student scaffold. Fill the blank entries in `configs/ddpm.yaml` and complete the code TODOs before running training or inference. The untouched config intentionally stops with a list of missing values. For setup help, both `python train.py --help` and `python inference.py --help` should run.
+For setup help, run `python train.py --help` or `python inference.py --help`. Some checks in `test_entrypoints.py` target the original unfinished scaffold and expect the completed entrypoints to stop at old TODO boundaries.
 
 # Starter Code Usage
 
@@ -73,6 +74,8 @@ Implement the DDIM from scratch:
 
 **NOTE: you need to set use_ddim to TRUE**
 
+Pass `--use_ddim true` to `inference.py` with the same trained checkpoint used for DDPM. Use equal step counts to compare the samplers at matched cost, and try fewer DDIM steps to measure speed versus quality.
+
 # 4. Implementing Latent DDPM
 
 Implement the Latent DDPM.
@@ -116,6 +119,31 @@ python inference.py --config configs/ddpm.yaml --ckpt /path/to/checkpoint
 Generate 5,000 images. With classifier-free guidance, generate 50 images for each of the 100 classes. Without classifier-free guidance, generate 5,000 unconditional images.
 
 Use `torchmetrics` to compute FID against the validation images and IS on the generated images. Include results for DDPM, DDPM + DDIM, latent DDPM, latent DDPM with CFG, and your advanced techniques in the report.
+
+# Final experiment runs
+
+Run these commands from the project root on approved project compute. The VAE checkpoint is needed before starting the latent runs. Each run writes a reusable `config.yaml` and its checkpoints under `outputs/`.
+
+```bash
+export WANDB_MODE=disabled
+python train.py --device cuda --output_dir outputs --run_name pixel
+python train.py --device cuda --output_dir outputs --run_name latent --latent_ddpm true
+python train.py --device cuda --output_dir outputs --run_name latent-cfg --latent_ddpm true --use_cfg true
+python train.py --device cuda --output_dir outputs --run_name latent-cfg-cosine --latent_ddpm true --use_cfg true --beta_schedule cosine
+```
+
+For each run, set `run_dir` to its actual output folder and `checkpoint` to the checkpoint you want to evaluate. Use the run's config so the model and scheduler settings match the checkpoint.
+
+```bash
+python inference.py --device cuda --config "$run_dir/config.yaml" --ckpt "$checkpoint" \
+  --num_inference_steps 200 --sample_grid "$run_dir/ddpm.png" 2>&1 | tee "$run_dir/ddpm.log"
+python inference.py --device cuda --config "$run_dir/config.yaml" --ckpt "$checkpoint" \
+  --use_ddim true --num_inference_steps 50 --sample_grid "$run_dir/ddim.png" 2>&1 | tee "$run_dir/ddim.log"
+```
+
+Evaluate the pixel checkpoint with both samplers and evaluate the three latent variants with matching sampler settings. Match the seeds, image resolution, data split, and optimization budget for the linear versus cosine comparison. Record step count, 5,000-image FID, IS mean and standard deviation, and generation time. Generation time excludes metric computation. The optional CFG grid shows one image from every tenth class. Compare the existing 64×64 baseline results separately from 128×128 runs.
+
+The cosine schedule follows [Nichol and Dhariwal (2021), Section 3.2](https://proceedings.mlr.press/v139/nichol21a.html). It changes the forward noise levels used during training, so train it from scratch and evaluate its own checkpoint.
 
 # 7. Deliverables
 

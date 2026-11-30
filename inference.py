@@ -32,7 +32,7 @@ def main():
     # seed everything
     seed_everything(args.seed)
     device = torch.device(args.device)
-    generator = torch.Generator(device=device)
+    generator = torch.Generator(device="cpu" if device.type == "mps" else device)
     generator.manual_seed(args.seed)
     
     # setup logging
@@ -60,8 +60,6 @@ def main():
         clip_sample=args.clip_sample,
         clip_sample_range=args.clip_sample_range,
     )
-    if scheduler is None:
-        raise NotImplementedError("Complete the scheduler setup TODO in inference.py before sampling.")
     scheduler = scheduler.to(device)
     
     # setup model
@@ -77,12 +75,12 @@ def main():
     if args.latent_ddpm:        
         vae = VAE()
         vae.init_from_ckpt('pretrained/model.ckpt')
-        vae.eval()
+        vae.requires_grad_(False).eval()
     # cfg
     class_embedder = None
     if args.use_cfg:
         # TODO: class embeder
-        class_embedder = ClassEmbedder(None)
+        class_embedder = ClassEmbedder(args.unet_ch, n_classes=args.num_classes)
         
     # send to device
     unet = unet.to(device)
@@ -104,9 +102,34 @@ def main():
         vae=vae,
         class_embedder=class_embedder,
     )
+    pipeline._progress_bar_config = {"disable": True}
 
     
     logger.info("***** Running Infrence *****")
+
+    # TODO: load validation images as reference batch
+    validation_dir = os.path.join(
+        os.path.dirname(os.path.normpath(args.data_dir)), "validation"
+    )
+    if not os.path.isdir(validation_dir):
+        raise FileNotFoundError(f"Validation directory not found: {validation_dir}")
+    pil_to_tensor = transforms.PILToTensor()
+    validation_dataset = datasets.ImageFolder(
+        validation_dir,
+        transform=transforms.Compose([
+            transforms.Resize((args.image_size, args.image_size)),
+            pil_to_tensor,
+        ]),
+    )
+    validation_loader = torch.utils.data.DataLoader(
+        validation_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=device.type == "cuda",
+    )
+    if args.use_cfg and args.num_classes != 100:
+        raise ValueError("CFG evaluation requires 100 classes and 50 images per class.")
 
     # TODO: using torchmetrics for evaluation, check the documents of torchmetrics
     from torchmetrics.image.fid import FrechetInceptionDistance
@@ -117,67 +140,61 @@ def main():
     metric_device = device if device.type == "cuda" else torch.device("cpu")
     fid = FrechetInceptionDistance(feature=2048, normalize=False).to(metric_device)
     inception = InceptionScore(normalize=False).to(metric_device)
-    pil_to_tensor = transforms.PILToTensor()
     
     # TODO: we run inference to generation 5000 images
     # TODO: with cfg, we generate 50 images per class 
     num_generated = 0
-    batch_size = args.batch_size
-    sampling_start = time.perf_counter()
+    sampling_seconds = 0.0
+    preview = []
     if args.use_cfg:
         # generate 50 images per class
-        for i in tqdm(range(args.num_classes)):
-            logger.info(f"Generating 50 images for class {i}")
-            batch_size = 50
-            classes = torch.full((batch_size,), i, dtype=torch.long, device=device)
-            gen_images = None 
-            fake_images = torch.stack([pil_to_tensor(image) for image in gen_images])
-            fid.update(fake_images.to(metric_device), real=False)
-            inception.update(fake_images.to(metric_device))
-            num_generated += len(gen_images)
+        batches = ((i, min(args.batch_size, 50 - start))
+                   for i in range(args.num_classes)
+                   for start in range(0, 50, args.batch_size))
     else:
         # generate 5000 images
-        for start in tqdm(range(0, 5000, args.batch_size)):
-            batch_size = min(args.batch_size, 5000 - start)
+        batches = ((None, min(args.batch_size, 5000 - start))
+                   for start in range(0, 5000, args.batch_size))
+
+    with tqdm(total=5000, desc="Generating images", unit="image") as progress:
+        for label, batch_size in batches:
+            sampling_start = time.perf_counter()
             gen_images = pipeline(
                 batch_size=batch_size,
                 num_inference_steps=args.num_inference_steps,
+                classes=label,
+                guidance_scale=args.cfg_guidance_scale if label is not None else None,
                 generator=generator,
                 device=device,
             )
+            sampling_seconds += time.perf_counter() - sampling_start
             fake_images = torch.stack([pil_to_tensor(image) for image in gen_images])
-            fid.update(fake_images.to(metric_device), real=False)
-            inception.update(fake_images.to(metric_device))
+            if args.sample_grid:
+                if label is None:
+                    preview.extend(fake_images[:16 - len(preview)])
+                elif label == 10 * len(preview):
+                    preview.append(fake_images[0])
+            fake_images = fake_images.to(metric_device)
+            fid.update(fake_images, real=False)
+            inception.update(fake_images)
             num_generated += len(gen_images)
+            progress.update(len(gen_images))
 
-    sampling_seconds = time.perf_counter() - sampling_start
     if num_generated != 5000:
         raise RuntimeError(f"Expected 5000 generated images, got {num_generated}.")
-    
-    # TODO: load validation images as reference batch
-    validation_dir = os.path.join(
-        os.path.dirname(os.path.normpath(args.data_dir)), "validation"
-    )
-    if not os.path.isdir(validation_dir):
-        raise FileNotFoundError(f"Validation directory not found: {validation_dir}")
-    validation_dataset = datasets.ImageFolder(
-        validation_dir,
-        transform=transforms.PILToTensor(),
-    )
-    validation_loader = torch.utils.data.DataLoader(
-        validation_dataset,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=device.type == "cuda",
-    )
+    if preview:
+        grid = make_grid(preview, nrow=4)
+        transforms.ToPILImage()(grid).save(args.sample_grid)
+
     for real_images, _ in tqdm(validation_loader, desc="Validation features"):
         fid.update(real_images.to(metric_device), real=True)
     
     # TODO: compute FID and IS
     fid_score = fid.compute().item()
     is_mean, is_std = inception.compute()
+    logger.info(f"Sampler: {scheduler_class.__name__}, steps: {args.num_inference_steps}, seed: {args.seed}")
     logger.info(f"Generated images: {num_generated}")
+    logger.info(f"Reference images: {len(validation_dataset)}")
     logger.info(f"Sampling time: {sampling_seconds:.2f} seconds")
     logger.info(f"Sampling throughput: {num_generated / sampling_seconds:.4f} images/second")
     logger.info(f"FID: {fid_score:.6f}")
